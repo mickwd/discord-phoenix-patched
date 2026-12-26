@@ -1,0 +1,15 @@
+# Build output (obj/ contains local machine paths)
+bin/
+obj/
+
+# Binaries are published in Releases
+*.exe
+
+# Copies of Discord.exe: do not redistribute
+*.orig-gate
+
+# Python / IDE
+__pycache__/
+.vs/
+.vscode/
+*.user

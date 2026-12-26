@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>DiscordPhoenixPatcher</AssemblyName>
+    <RootNamespace>DiscordPhoenixPatcher</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>Discord Phoenix Patcher</Product>
+    <AssemblyTitle>Discord Phoenix Patcher</AssemblyTitle>
+    <Description>Unlocks Discord Phoenix (access gate 2026-11-phoenix-app-access) with a 2-byte patch.</Description>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- Publishing: a single self-contained .exe for Windows x64 -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishTrimmed>true</PublishTrimmed>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <DebugType>none</DebugType>
+    <Deterministic>true</Deterministic>
+    <!-- Do not embed the commit: the .exe must be reproducible from any clone -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+</Project>
