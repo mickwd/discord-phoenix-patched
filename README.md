@@ -105,6 +105,19 @@ python -I patch_gate.py <path\to\Discord.exe> <je_offset_in_hex>
 
 `find_gate.py` shows the offset of `test al, al`. The `je` that `patch_gate.py` expects is **2 bytes later**: add `0x2`. These scripts don't change the launcher settings.
 
+## Linux port
+
+[`discord-phoenix-patcher`](discord-phoenix-patcher) is a Linux port of the patcher: one Python 3 script (stdlib only) that patches `bin/discord-phoenix` under `~/.config/discord/phoenix-<version>/`. Same behaviour as the Windows tool — backup (`discord-phoenix.orig-gate`, SHA-256 verified), revert, `distribution = "phoenix"` in `launcher_settings.toml`, closes running Phoenix before patching — and the same options:
+
+```sh
+./discord-phoenix-patcher --check     # status only, changes nothing
+./discord-phoenix-patcher             # find, back up, patch, set launcher
+./discord-phoenix-patcher --revert    # restore the original, distribution = "app"
+./discord-phoenix-patcher --path ~/.config/discord/phoenix-2.0.102204
+```
+
+The gate pattern is the same, but the Linux decision routine uses `[rbx]`/`lea rdx` instead of Windows' `[rsi]`/`lea r8`; the script accepts both. Tests: `python3 -m unittest discover -s tests -v`.
+
 ## Project structure
 
 ```text
@@ -113,6 +126,8 @@ python -I patch_gate.py <path\to\Discord.exe> <je_offset_in_hex>
 ├── patcher/                        C# source code
 │   ├── DiscordPhoenixPatcher.csproj
 │   └── Program.cs
+├── discord-phoenix-patcher         Linux port (Python 3, stdlib only)
+├── tests/                          Tests for the Linux port
 ├── find_gate.py                    Locates the check (read-only)
 ├── patch_gate.py                   Applies the patch manually
 └── LICENSE

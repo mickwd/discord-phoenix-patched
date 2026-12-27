@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""Discord Phoenix Patcher — Linux.
+
+Removes the "No Access — This client is only available for select users."
+gate from Discord Phoenix by NOP-ing the `je` of the access check
+(experiment 2026-11-phoenix-app-access) in bin/discord-phoenix.
+
+Linux port of github.com/mickwd/discord-phoenix-patched (Windows, C#).
+Python 3, stdlib only.
+"""
+import hashlib
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+LAUNCHER_SETTINGS = "launcher_settings.toml"
+
+EXPERIMENT_KEY = b"2026-11-phoenix-app-access"
+
+
+@dataclass
+class GateScan:
+    patched: bool
+    check_off: int   # file offset of the `test al, al` (start of the decision routine)
+    rel: int         # rel8 of the je (recomputed when patched)
+    lea_off: int     # file offset of the lea that loads the experiment key
+    error: str | None
+
+
+def elf_vaddr(data: bytes, off: int):
+    """Virtual address for a file offset in an ELF64 binary, or None."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        return None
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    e_shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64:
+        return None
+    for i in range(e_shnum):
+        o = e_shoff + i * e_shentsize
+        if o + 64 > len(data):
+            break
+        sh_addr, sh_offset, sh_size = struct.unpack_from("<QQQ", data, o + 0x10)
+        if sh_addr and sh_offset <= off < sh_offset + sh_size:
+            return sh_addr + (off - sh_offset)
+    return None
+
+
+def find_gate(data: bytes) -> GateScan:
+    """Locate the gate decision routine in a Phoenix binary.
+
+    Works in virtual-address space for ELF binaries, in file-offset space
+    otherwise (synthetic blobs). The pattern is the decision routine right
+    before the lea that loads the experiment key:
+
+        84 c0                test al, al
+        74 <rel>             je   <lea>        <-- patched to 90 90
+        c6 <m1> 02           mov  byte [rX], 2
+        48 c7 <m2> 08 00 00 00 00   mov qword [rX+8], 0   (m2 same reg as m1)
+        e9 <disp32>          jmp  ...
+    """
+    key_offs = []
+    start = 0
+    while True:
+        i = data.find(EXPERIMENT_KEY, start)
+        if i < 0:
+            break
+        key_offs.append(i)
+        start = i + 1
+    if not key_offs:
+        return GateScan(False, 0, 0, 0, f'Experiment string "{EXPERIMENT_KEY.decode()}" not found in the binary.')
+
+    use_vaddr = elf_vaddr(data, key_offs[0]) is not None
+
+    def coord(off: int):
+        if use_vaddr:
+            v = elf_vaddr(data, off)
+            return v if v is not None else off
+        return off
+
+    key_coords = {coord(k) for k in key_offs}
+
+    # lea r64, [rip+disp32] referencing the key (any REX.W register).
+    lea_offs = []
+    n = len(data)
+    for m in re.finditer(rb"[\x48-\x4f]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]", data):
+        i = m.start()
+        disp = struct.unpack_from("<i", data, i + 3)[0]
+        if coord(i) + 7 + disp in key_coords:
+            lea_offs.append(i)
+    if not lea_offs:
+        return GateScan(False, 0, 0, 0, "The experiment string exists but no LEA instruction references it.")
+
+    found = []
+    for lea in lea_offs:
+        for p in range(max(0, lea - 64), lea):
+            if p + 16 > n:
+                break
+            if data[p] != 0x84 or data[p + 1] != 0xC0:
+                continue
+            orig = data[p + 2] == 0x74
+            nop = data[p + 2] == 0x90 and data[p + 3] == 0x90
+            if not orig and not nop:
+                continue
+            if data[p + 4] != 0xC6:
+                continue
+            m1 = data[p + 5]
+            if (m1 & 0xC0) != 0 or (m1 & 0x38) != 0:
+                continue  # mod=00, reg=000 (c6 /0), rm frei
+            if data[p + 6] != 0x02:
+                continue
+            if data[p + 7] != 0x48 or data[p + 8] != 0xC7:
+                continue
+            m2 = data[p + 9]
+            if (m2 & 0xF8) != 0x40 or (m2 & 0x07) != (m1 & 0x07):
+                continue
+            if data[p + 10] != 0x08:
+                continue
+            if data[p + 11] or data[p + 12] or data[p + 13] or data[p + 14]:
+                continue
+            if data[p + 15] != 0xE9:
+                continue
+            if orig:
+                rel = data[p + 3]
+                if p + 4 + rel != lea:
+                    continue
+                found.append((p, rel, False, lea))
+            else:
+                rel = lea - (p + 2) - 2
+                if not (0 <= rel <= 0x7F):
+                    continue
+                found.append((p, rel, True, lea))
+
+    found = list(dict.fromkeys(found))
+    if not found:
+        return GateScan(False, 0, 0, 0, "Pattern test al,al; je; mov byte [rX],2 ... not found near the experiment key.")
+    if len(found) > 1:
+        unpatched = [f for f in found if not f[2]]
+        if len(unpatched) == 1:
+            found = unpatched
+        else:
+            return GateScan(False, 0, 0, 0,
+                            "Ambiguous pattern: %d matches at offsets %s"
+                            % (len(found), ", ".join("0x%X" % f[0] for f in found)))
+
+    c = found[0]
+    return GateScan(c[2], c[0], c[1], c[3], None)
+
+
+class PatcherError(Exception):
+    pass
+
+
+@dataclass
+class PatchInfo:
+    je_off: int
+    rel: int
+    orig_sha: str
+    new_sha: str
+    backup: str
+
+
+@dataclass
+class RevertInfo:
+    restored_from_backup: bool
+    sha: str
+
+
+def read_file(path: str) -> bytes:
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def patch_binary(path: str) -> PatchInfo:
+    """NOP the gate's je in place; back up the original first."""
+    data = read_file(path)
+    scan = find_gate(data)
+    if scan.error:
+        raise PatcherError(scan.error)
+    if scan.patched:
+        raise PatcherError("already patched")
+    orig_sha = hashlib.sha256(data).hexdigest()
+    backup = path + ".orig-gate"
+    if os.path.exists(backup):
+        if sha256_file(backup) != orig_sha:
+            raise PatcherError("backup exists with a different SHA-256; not patching")
+    else:
+        shutil.copy2(path, backup)
+        if sha256_file(backup) != orig_sha:
+            raise PatcherError("backup does not match the original; not patching")
+
+    je_off = scan.check_off + 2
+    if data[je_off] != 0x74:
+        raise PatcherError("expected 74 at the je position")
+    with open(path, "r+b") as f:
+        f.seek(je_off)
+        f.write(b"\x90\x90")
+        f.flush()
+        os.fsync(f.fileno())
+
+    after = read_file(path)
+    post = find_gate(after)
+    if post.error or not post.patched or post.check_off != scan.check_off or len(after) != len(data):
+        try:
+            shutil.copy2(backup, path)
+        except OSError:
+            pass
+        raise PatcherError("verification after patching failed; backup restored")
+    return PatchInfo(je_off, scan.rel, orig_sha, hashlib.sha256(after).hexdigest(), backup)
+
+
+def revert_binary(path: str) -> RevertInfo:
+    """Restore the backup, or rebuild the je if the backup does not fit."""
+    data = read_file(path)
+    scan = find_gate(data)
+    if scan.error:
+        raise PatcherError(scan.error)
+    if not scan.patched:
+        return RevertInfo(False, hashlib.sha256(data).hexdigest())
+
+    backup = path + ".orig-gate"
+    if os.path.exists(backup):
+        b = read_file(backup)
+        bs = find_gate(b)
+        if not bs.error and not bs.patched and len(b) == len(data):
+            shutil.copy2(backup, path)
+            restored = read_file(path)
+            vs = find_gate(restored)
+            if vs.error or vs.patched:
+                raise PatcherError("verification after reverting failed")
+            return RevertInfo(True, hashlib.sha256(restored).hexdigest())
+
+    buf = bytearray(data)
+    buf[scan.check_off + 2] = 0x74
+    buf[scan.check_off + 3] = scan.rel
+    with open(path, "r+b") as f:
+        f.seek(scan.check_off + 2)
+        f.write(bytes([0x74, scan.rel]))
+        f.flush()
+        os.fsync(f.fileno())
+    after = read_file(path)
+    vs = find_gate(after)
+    if vs.error or vs.patched:
+        raise PatcherError("verification after reverting failed")
+    return RevertInfo(False, hashlib.sha256(after).hexdigest())
+
+
+def describe_launcher(path: str) -> str:
+    try:
+        text = read_file(path).decode("utf-8", errors="replace")
+        m = re.search(r'(?m)^\s*distribution\s*=\s*"([^"]*)"', text)
+        return f'distribution = "{m.group(1)}"' if m else "no distribution key"
+    except OSError as e:
+        return f"unreadable ({e})"
+
+
+def set_launcher_distribution(root: str, value: str):
+    """Write/replace the root `distribution` key, preserving the rest. None on success."""
+    try:
+        path = os.path.join(root, LAUNCHER_SETTINGS)
+        new_line = f'distribution = "{value}"'
+        text = read_file(path).decode("utf-8") if os.path.exists(path) else ""
+        lines = text.split("\n") if text else []
+
+        replaced = False
+        first_table = len(lines)
+        for i, line in enumerate(lines):
+            if line.strip().startswith("["):
+                first_table = i
+                break
+        for i in range(first_table):
+            line = lines[i].rstrip("\r")
+            m = re.match(r"^(\s*)distribution\s*=", line)
+            if m:
+                ending = "\r" if lines[i].endswith("\r") else ""
+                lines[i] = m.group(1) + new_line + ending
+                replaced = True
+                break
+
+        if replaced:
+            result = "\n".join(lines)
+        elif not text:
+            result = new_line + "\n"
+        else:
+            result = new_line + "\n" + text
+
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(result)
+        return None
+    except OSError as e:
+        return str(e)
+
+
+@dataclass
+class PhoenixLoc:
+    exe: str
+    phoenix_dir: str
+    root_dir: str
+    version: str | None
+
+
+def discord_root() -> str:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "discord")
+
+
+def _version_of(dir_path: str):
+    m = re.match(r"^phoenix-(\d+(?:\.\d+)+)$", os.path.basename(dir_path.rstrip("/")))
+    return m.group(1) if m else None
+
+
+def _version_key(version: str):
+    return tuple(int(p) for p in version.split("."))
+
+
+def _versioned_phoenix_dirs(root: str):
+    result = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return result
+    for name in names:
+        version = _version_of(name)
+        if version is None:
+            continue
+        exe = os.path.join(root, name, "bin", "discord-phoenix")
+        if os.path.isfile(exe):
+            result.append((version, exe))
+    result.sort(key=lambda tv: _version_key(tv[0]), reverse=True)
+    return result
+
+
+def find_phoenix(hint):
+    """Locate the Phoenix binary: explicit hint, else newest phoenix-* under the root."""
+    if hint and hint.strip():
+        h = os.path.expanduser(hint.strip().strip('"'))
+        if os.path.isfile(h):
+            exe = os.path.realpath(h)
+            if os.path.basename(exe) == "discord-phoenix":
+                phoenix_dir = os.path.dirname(os.path.dirname(exe))
+            else:
+                phoenix_dir = os.path.dirname(exe)
+            return PhoenixLoc(exe, phoenix_dir, os.path.dirname(phoenix_dir), _version_of(phoenix_dir))
+        if os.path.isdir(h):
+            direct = os.path.join(h, "bin", "discord-phoenix")
+            if os.path.isfile(direct):
+                return PhoenixLoc(direct, h.rstrip("/"), os.path.dirname(h.rstrip("/")), _version_of(h))
+            cands = _versioned_phoenix_dirs(h)
+            if cands:
+                version, exe = cands[0]
+                return PhoenixLoc(exe, os.path.dirname(os.path.dirname(exe)), h.rstrip("/"), version)
+            raise PatcherError(f'Discord Phoenix not found in "{h}".')
+        raise PatcherError(f'The given path does not exist: "{h}".')
+
+    root = discord_root()
+    if not os.path.isdir(root):
+        raise PatcherError(f'"{root}" does not exist. Is Discord Phoenix installed?')
+    cands = _versioned_phoenix_dirs(root)
+    if not cands:
+        raise PatcherError(f'No phoenix-* folders containing bin/discord-phoenix inside "{root}".')
+    version, exe = cands[0]
+    phoenix_dir = os.path.dirname(os.path.dirname(exe))
+    return PhoenixLoc(exe, phoenix_dir, root, version)
+
+
+def find_phoenix_processes(exe: str):
+    """PIDs whose executable lives inside the Phoenix folder."""
+    pdir = os.path.dirname(os.path.realpath(exe))
+    pids = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            link = os.readlink(f"/proc/{entry}/exe")
+        except OSError:
+            continue
+        if os.path.dirname(os.path.realpath(link)) == pdir:
+            pids.append(int(entry))
+    return pids
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def close_processes(pids) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 3
+    while time.time() < deadline and any(_alive(p) for p in pids):
+        time.sleep(0.1)
+    for pid in pids:
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(1.2)
+    for pid in pids:
+        if _alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def confirm(prompt: str, default: bool) -> bool:
+    if not sys.stdin.isatty():
+        return default
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if not line:
+        return default
+    line = line.strip().lower()
+    if not line:
+        return default
+    return line[0] in "syj"
+
+
+def start_discord(phoenix: PhoenixLoc, no_open: bool) -> None:
+    if no_open:
+        return
+    launcher = os.path.realpath("/usr/bin/discord") if os.path.exists("/usr/bin/discord") else None
+    if launcher and os.path.exists(launcher):
+        cmd = [launcher]
+    else:
+        wrapper = os.path.join(phoenix.phoenix_dir, "Discord")
+        cmd = [wrapper] if os.path.isfile(wrapper) else [phoenix.exe]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print(f"Started: {cmd[0]}")
+    except OSError as e:
+        print(f"Could not open it automatically: {e}. Open it manually.")
+
+
+def find_electron_processes(root_dir: str):
+    """Processes of the old Electron client: <root>/app-x.y.z/Discord."""
+    root = os.path.realpath(root_dir)
+    pids = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            link = os.path.realpath(os.readlink(f"/proc/{entry}/exe"))
+        except OSError:
+            continue
+        d = os.path.dirname(link)
+        parent = os.path.dirname(d)
+        if parent == root and os.path.basename(d).startswith("app-"):
+            pids.append(int(entry))
+    return pids
+
+
+def pause_if_interactive() -> None:
+    if not sys.stdin.isatty():
+        return
+    print()
+    sys.stdout.write("Press Enter to exit...")
+    sys.stdout.flush()
+    sys.stdin.readline()
+
+
+def print_help() -> None:
+    print("Discord Phoenix Patcher (Linux) — unlocks Discord Phoenix (gate 2026-11-phoenix-app-access)")
+    print()
+    print("Usage: discord-phoenix-patcher [options] [path to discord-phoenix or Phoenix folder]")
+    print()
+    print("No options: finds Phoenix, makes a backup (discord-phoenix.orig-gate), applies the patch")
+    print('            (74 10 -> 90 90 on the access check\'s je) and sets the launcher')
+    print('            to Phoenix mode (distribution = "phoenix").')
+    print()
+    print("Options:")
+    print("  --check, -c         Only show the current status (changes nothing).")
+    print("  --revert, -r        Undo the patch (restore the original and distribution = \"app\").")
+    print("  --path <path>, -p   Path to discord-phoenix or the Phoenix folder.")
+    print("  --no-launcher       Leave launcher_settings.toml untouched.")
+    print("  --no-open           Don't open Discord afterwards or offer to close the Electron client.")
+    print("  --help, -h          Show this help.")
+
+
+def main(argv) -> int:
+    revert = check = no_launcher = no_open = False
+    hint = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--revert", "-r"):
+            revert = True
+        elif a in ("--check", "-c"):
+            check = True
+        elif a == "--no-launcher":
+            no_launcher = True
+        elif a == "--no-open":
+            no_open = True
+        elif a in ("--help", "-h", "/?"):
+            print_help()
+            return 0
+        elif a.startswith("--path="):
+            hint = a[len("--path="):]
+        elif a in ("--path", "-p") and i + 1 < len(argv):
+            hint = argv[i + 1]
+            i += 1
+        elif not a.startswith("-") and hint is None:
+            hint = a
+        else:
+            print(f"Unrecognized argument: {a}", file=sys.stderr)
+            print_help()
+            return 1
+        i += 1
+
+    print("Discord Phoenix Patcher (Linux) — access gate bypass (experiment 2026-11-phoenix-app-access)")
+    print("=" * 78)
+
+    try:
+        phoenix = find_phoenix(hint)
+    except PatcherError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print("Hint: pass the path to discord-phoenix or its folder, or use --path <path>.", file=sys.stderr)
+        return 1
+
+    exe = phoenix.exe
+    backup = exe + ".orig-gate"
+    launcher_root = phoenix.root_dir
+    data = read_file(exe)
+    scan = find_gate(data)
+    if scan.error:
+        print(f"ERROR: {scan.error}", file=sys.stderr)
+        print("This binary does not look like Phoenix with the expected gate, or it is an unrecognized version.", file=sys.stderr)
+        return 1
+
+    patched = scan.patched
+    print(f"Phoenix found     : {exe}")
+    if phoenix.version:
+        print(f"Version           : {phoenix.version}")
+    print(f"Status            : {'PATCHED (gate disabled)' if patched else 'not patched (gate active)'}")
+    print(f"Check offset      : 0x{scan.check_off:X}  (original je: 74 {scan.rel:02X} -> NOP 90 90)")
+    print(f"Current SHA256    : {hashlib.sha256(data).hexdigest()}")
+
+    if check:
+        if os.path.exists(backup):
+            print(f"Backup            : {backup}")
+            print(f"Backup SHA256     : {sha256_file(backup)}")
+        else:
+            print("Backup            : (none)")
+        ls = os.path.join(launcher_root, LAUNCHER_SETTINGS)
+        print(f"Launcher          : {describe_launcher(ls) if os.path.exists(ls) else 'launcher_settings.toml does not exist'}")
+        return 0
+
+    if revert:
+        if not patched:
+            print("Nothing to revert: the binary is not patched.")
+            if not no_launcher:
+                err = set_launcher_distribution(launcher_root, "app")
+                if err:
+                    print(f"Launcher warning  : {err}")
+            return 0
+        running = find_phoenix_processes(exe)
+        closed = False
+        if running:
+            print()
+            print("Phoenix is running and must be closed to modify the binary.")
+            if not confirm("Close it now? [Y/N] (Enter = Y): ", True):
+                print("Close it manually and run the patcher again.")
+                return 1
+            close_processes(running)
+            closed = True
+        try:
+            r = revert_binary(exe)
+        except PatcherError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 1
+        print()
+        print(f"Revert OK ({'restored from ' + os.path.basename(backup) if r.restored_from_backup else 'je rebuilt'}).")
+        print(f"Restored SHA256   : {r.sha}")
+        if not no_launcher:
+            err = set_launcher_distribution(launcher_root, "app")
+            if err:
+                print(f"Launcher warning  : {err}")
+            else:
+                print('Launcher          : distribution = "app" (back to the Electron client).')
+        if closed and not no_open and confirm("Open Discord now? [Y/N] (Enter = Y): ", True):
+            start_discord(phoenix, no_open)
+        pause_if_interactive()
+        return 0
+
+    # ---------------- Patch ----------------
+    if patched:
+        print("The binary is already patched; leaving it untouched.")
+        if os.path.exists(backup):
+            print(f"Backup available  : {backup}")
+        if not no_launcher:
+            err = set_launcher_distribution(launcher_root, "phoenix")
+            if err:
+                print(f"Launcher warning  : {err}")
+            else:
+                print('Launcher          : distribution = "phoenix" in launcher_settings.toml')
+        if not no_open:
+            electron = find_electron_processes(phoenix.root_dir)
+            if electron:
+                print()
+                print("Discord (Electron) is running.")
+                if confirm("Close it and switch to Phoenix now? [Y/N] (Enter = Y): ", True):
+                    close_processes(electron)
+                    time.sleep(1)
+                    start_discord(phoenix, no_open)
+                else:
+                    print("When you want to use Phoenix: close Electron and open Discord as usual.")
+            elif not find_phoenix_processes(exe) and confirm("Open Phoenix now? [Y/N] (Enter = Y): ", True):
+                start_discord(phoenix, no_open)
+        pause_if_interactive()
+        return 0
+
+    running = find_phoenix_processes(exe)
+    closed = False
+    if running:
+        print()
+        print("Phoenix is running and must be closed to modify the binary.")
+        if not confirm("Close it now? [Y/N] (Enter = Y): ", True):
+            print("Close it manually and run the patcher again.")
+            return 1
+        close_processes(running)
+        closed = True
+
+    data = read_file(exe)  # erneut lesen, falls sich die Datei beim Schliessen geaendert hat
+    scan = find_gate(data)
+    if scan.error or scan.patched:
+        print(f"ERROR: {scan.error or 'the file changed state unexpectedly.'}", file=sys.stderr)
+        return 1
+
+    try:
+        info = patch_binary(exe)
+    except PatcherError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    print()
+    print(f"Patch applied     : 74 {info.rel:02X} -> 90 90 at offset 0x{info.je_off:X}")
+    print(f"Original SHA256   : {info.orig_sha}")
+    print(f"Patched SHA256    : {info.new_sha}")
+    print(f"Backup            : {info.backup}")
+    if not no_launcher:
+        err = set_launcher_distribution(launcher_root, "phoenix")
+        if err:
+            print(f"Launcher warning  : {err}")
+        else:
+            print('Launcher          : distribution = "phoenix" in launcher_settings.toml')
+    print()
+    print('DONE. The "No Access" gate is gone: just open Discord Phoenix.')
+    print("To revert: discord-phoenix-patcher --revert")
+    if closed and not no_open and confirm("Open Phoenix now? [Y/N] (Enter = Y): ", True):
+        start_discord(phoenix, no_open)
+    pause_if_interactive()
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
