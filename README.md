@@ -2,6 +2,8 @@
 
 A Windows x64 tool that removes the **"No Access — This client is only available for select users."** screen from Discord Phoenix. It changes 2 bytes in `Discord.exe`, backs up the original, and can be undone.
 
+> **Linux?** See [`linux/discord_phoenix_patcher.py`](linux/discord_phoenix_patcher.py) for the port to the Linux build of Phoenix (Python 3, no dependencies). It patches `bin/discord-phoenix` (ELF x86-64) instead of `Discord.exe` and keeps the same options and behaviour.
+
 **[⬇ Download the latest version](../../releases/latest)** · Open source · [Verify the `.exe` yourself](#why-trust-the-exe)
 
 > [!WARNING]
